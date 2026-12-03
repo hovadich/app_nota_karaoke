@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title>Avaliador de Canto</title>
+
+<style>
+
+*{
+    box-sizing:border-box;
+}
+
+body{
+    font-family:Arial,sans-serif;
+    background:#f4f6f9;
+    margin:0;
+    padding:15px;
+    line-height:1.5;
+}
+
+.container{
+    width:100%;
+    max-width:900px;
+    margin:auto;
+    background:white;
+    padding:20px;
+    border-radius:12px;
+    box-shadow:0 0 10px rgba(0,0,0,.1);
+}
+
+h1{
+    text-align:center;
+    margin-top:0;
+}
+
+.button-group{
+    display:flex;
+    flex-wrap:wrap;
+    gap:10px;
+}
+
+button{
+    flex:1;
+    min-width:180px;
+    border:none;
+    border-radius:8px;
+    padding:14px;
+    cursor:pointer;
+    background:#2563eb;
+    color:white;
+    font-size:1rem;
+    font-weight:bold;
+}
+
+button:hover{
+    background:#1d4ed8;
+}
+
+.card{
+    margin-top:15px;
+    display:grid;
+    grid-template-columns:repeat(2,1fr);
+    gap:12px;
+}
+
+.metric{
+    background:#f8fafc;
+    padding:12px;
+    border-radius:8px;
+    border:1px solid #e5e7eb;
+}
+
+canvas{
+    width:100%;
+    height:140px;
+    margin-top:15px;
+    border-radius:8px;
+    background:#111;
+}
+
+#resultado{
+    margin-top:20px;
+    text-align:center;
+    font-size:1.4rem;
+    font-weight:bold;
+}
+
+.status{
+    margin-top:10px;
+    text-align:center;
+    font-weight:bold;
+    color:#059669;
+}
+
+@media(max-width:768px){
+
+    .card{
+        grid-template-columns:1fr;
+    }
+
+    button{
+        min-width:100%;
+    }
+
+}
+
+</style>
+</head>
+<body>
+
+<div class="container">
+
+<h1>🎤 Avaliador de Canto</h1>
+
+<p>
+Esta aplicação capta o áudio do microfone e estima:
+</p>
+
+<ul>
+<li>Afinação (pitch)</li>
+<li>Estabilidade vocal</li>
+<li>Ritmo</li>
+<li>Nota final</li>
+</ul>
+
+<div class="button-group">
+
+<button id="ativarMic">
+🎙️ Ativar Microfone
+</button>
+
+<button id="iniciar">
+🎤 Iniciar Avaliação
+</button>
+
+<button id="parar">
+🏁 Finalizar Avaliação
+</button>
+
+</div>
+
+<div class="status" id="status">
+Microfone não ativado
+</div>
+
+<div class="card">
+
+<div class="metric">
+Nota Detectada:
+<span id="nota">-</span>
+</div>
+
+<div class="metric">
+Frequência:
+<span id="freq">-</span> Hz
+</div>
+
+<div class="metric">
+Precisão de Afinação:
+<span id="afinacao">0</span>%
+</div>
+
+<div class="metric">
+Ritmo:
+<span id="ritmo">0</span>%
+</div>
+
+</div>
+
+<canvas id="wave"></canvas>
+
+<div id="resultado"></div>
+
+</div>
+
+<script>
+
+let audioContext;
+let analyser;
+let microphone;
+let dataArray;
+let animationId;
+let audioStream = null;
+let micPronto = false;
+
+let totalSamples = 0;
+let pitchHits = 0;
+let rhythmEvents = [];
+let previousEnergy = 0;
+
+const notas = [
+"C","C#","D","D#","E","F",
+"F#","G","G#","A","A#","B"
+];
+
+function frequencyToNote(freq){
+
+    const midi =
+        Math.round(
+            12 * Math.log2(freq / 440) + 69
+        );
+
+    return notas[
+        ((midi % 12) + 12) % 12
+    ];
+}
+
+function autoCorrelate(buffer,sampleRate){
+
+    let SIZE = buffer.length;
+
+    let rms = 0;
+
+    for(let i=0;i<SIZE;i++){
+        rms += buffer[i] * buffer[i];
+    }
+
+    rms = Math.sqrt(rms / SIZE);
+
+    if(rms < 0.01){
+        return -1;
+    }
+
+    let r1 = 0;
+    let r2 = SIZE - 1;
+
+    const threshold = 0.2;
+
+    for(let i=0;i<SIZE/2;i++){
+        if(Math.abs(buffer[i]) < threshold){
+            r1 = i;
+            break;
+        }
+    }
+
+    for(let i=1;i<SIZE/2;i++){
+        if(Math.abs(buffer[SIZE-i]) < threshold){
+            r2 = SIZE - i;
+            break;
+        }
+    }
+
+    buffer = buffer.slice(r1,r2);
+    SIZE = buffer.length;
+
+    const c = new Array(SIZE).fill(0);
+
+    for(let i=0;i<SIZE;i++){
+        for(let j=0;j<SIZE-i;j++){
+            c[i]+=buffer[j]*buffer[j+i];
+        }
+    }
+
+    let d = 0;
+
+    while(c[d] > c[d+1]){
+        d++;
+    }
+
+    let maxVal = -1;
+    let maxPos = -1;
+
+    for(let i=d;i<SIZE;i++){
+        if(c[i] > maxVal){
+            maxVal = c[i];
+            maxPos = i;
+        }
+    }
+
+    if(maxPos <= 0){
+        return -1;
+    }
+
+    return sampleRate/maxPos;
+}
+
+async function ativarMicrofone(){
+
+    try{
+
+        audioStream =
+            await navigator.mediaDevices.getUserMedia({
+                audio:{
+                    echoCancellation:true,
+                    noiseSuppression:true,
+                    autoGainControl:true
+                }
+            });
+
+        const AC =
+            window.AudioContext ||
+            window.webkitAudioContext;
+
+        audioContext = new AC();
+
+        if(audioContext.state === "suspended"){
+            await audioContext.resume();
+        }
+
+        analyser =
+            audioContext.createAnalyser();
+
+        analyser.fftSize = 2048;
+
+        microphone =
+            audioContext.createMediaStreamSource(
+                audioStream
+            );
+
+        microphone.connect(analyser);
+
+        dataArray =
+            new Float32Array(
+                analyser.fftSize
+            );
+
+        micPronto = true;
+
+        document.getElementById("status")
+            .innerText =
+            "✅ Microfone ativado";
+
+    }catch(error){
+
+        console.error(error);
+
+        document.getElementById("status")
+            .innerText =
+            "❌ Permissão negada";
+
+        alert(
+            "Não foi possível acessar o microfone."
+        );
+    }
+}
+
+function iniciar(){
+
+    if(!micPronto){
+
+        alert(
+            "Primeiro clique em ATIVAR MICROFONE."
+        );
+
+        return;
+    }
+
+    totalSamples = 0;
+    pitchHits = 0;
+    rhythmEvents = [];
+    previousEnergy = 0;
+
+    monitorar();
+}
+
+function monitorar(){
+
+    analyser.getFloatTimeDomainData(
+        dataArray
+    );
+
+    const pitch =
+        autoCorrelate(
+            dataArray,
+            audioContext.sampleRate
+        );
+
+    if(pitch > 0){
+
+        document.getElementById("freq")
+            .innerText =
+            pitch.toFixed(1);
+
+        const nota =
+            frequencyToNote(pitch);
+
+        document.getElementById("nota")
+            .innerText = nota;
+
+        totalSamples++;
+
+        if([
+            "C","D","E",
+            "F","G","A","B"
+        ].includes(nota)){
+            pitchHits++;
+        }
+    }
+
+    let energy = 0;
+
+    for(let i=0;i<dataArray.length;i++){
+        energy += Math.abs(dataArray[i]);
+    }
+
+    energy /= dataArray.length;
+
+    if(
+        energy > 0.08 &&
+        previousEnergy <= 0.08
+    ){
+        rhythmEvents.push(Date.now());
+    }
+
+    previousEnergy = energy;
+
+    atualizarIndicadores();
+
+    desenhar();
+
+    animationId =
+        requestAnimationFrame(
+            monitorar
+        );
+}
+
+function atualizarIndicadores(){
+
+    const accuracy =
+        totalSamples === 0
+        ? 0
+        : Math.round(
+            (pitchHits / totalSamples) * 100
+        );
+
+    document.getElementById("afinacao")
+        .innerText = accuracy;
+}
+
+function calcularRitmo(){
+
+    if(rhythmEvents.length < 3){
+        return 50;
+    }
+
+    let intervals = [];
+
+    for(let i=1;i<rhythmEvents.length;i++){
+
+        intervals.push(
+            rhythmEvents[i]
+            -
+            rhythmEvents[i-1]
+        );
+    }
+
+    const media =
+        intervals.reduce((a,b)=>a+b,0)
+        / intervals.length;
+
+    const variancia =
+        intervals.reduce(
+            (s,v)=>
+            s+Math.pow(v-media,2),
+            0
+        )
+        /
+        intervals.length;
+
+    const desvio =
+        Math.sqrt(variancia);
+
+    let ritmo =
+        100 -
+        ((desvio/media)*100);
+
+    ritmo =
+        Math.max(
+            0,
+            Math.min(100,ritmo)
+        );
+
+    return Math.round(ritmo);
+}
+
+function parar(){
+
+    cancelAnimationFrame(
+        animationId
+    );
+
+    const afinacao =
+        parseInt(
+            document.getElementById(
+                "afinacao"
+            ).innerText
+        );
+
+    const ritmo =
+        calcularRitmo();
+
+    document.getElementById("ritmo")
+        .innerText = ritmo;
+
+    const notaFinal =
+        Math.round(
+            afinacao * 0.7 +
+            ritmo * 0.3
+        );
+
+    document.getElementById("resultado")
+        .innerHTML = `
+        🏆 Nota Final: ${notaFinal}/100
+        <br><br>
+        Afinação: ${afinacao}/100
+        <br>
+        Ritmo: ${ritmo}/100
+    `;
+
+    if(audioStream){
+
+        audioStream
+            .getTracks()
+            .forEach(
+                track=>track.stop()
+            );
+
+        audioStream = null;
+    }
+
+    if(audioContext){
+        audioContext.close();
+    }
+
+    micPronto = false;
+
+    document.getElementById("status")
+        .innerText =
+        "Microfone desligado";
+}
+
+function desenhar(){
+
+    const canvas =
+        document.getElementById("wave");
+
+    const ctx =
+        canvas.getContext("2d");
+
+    const ratio =
+        window.devicePixelRatio || 1;
+
+    const width =
+        canvas.offsetWidth;
+
+    const height =
+        canvas.offsetHeight;
+
+    canvas.width =
+        width * ratio;
+
+    canvas.height =
+        height * ratio;
+
+    ctx.setTransform(1,0,0,1,0,0);
+
+    ctx.scale(ratio,ratio);
+
+    ctx.fillStyle = "#111";
+
+    ctx.fillRect(
+        0,
+        0,
+        width,
+        height
+    );
+
+    ctx.strokeStyle =
+        "#00ff88";
+
+    ctx.lineWidth = 2;
+
+    ctx.beginPath();
+
+    const slice =
+        width / dataArray.length;
+
+    let x = 0;
+
+    for(let i=0;i<dataArray.length;i++){
+
+        let y =
+            dataArray[i] * 50 +
+            height / 2;
+
+        if(i===0){
+            ctx.moveTo(x,y);
+        }else{
+            ctx.lineTo(x,y);
+        }
+
+        x += slice;
+    }
+
+    ctx.stroke();
+}
+
+document
+.getElementById("ativarMic")
+.addEventListener(
+    "click",
+    ativarMicrofone
+);
+
+document
+.getElementById("iniciar")
+.addEventListener(
+    "click",
+    iniciar
+);
+
+document
+.getElementById("parar")
+.addEventListener(
+    "click",
+    parar
+);
+
+document.addEventListener(
+    "touchstart",
+    async ()=>{
+
+        if(
+            audioContext &&
+            audioContext.state ===
+            "suspended"
+        ){
+            await audioContext.resume();
+        }
+    },
+    {once:true}
+);
+
+</script>
+
+</body>
+</html>
